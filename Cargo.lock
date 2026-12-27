@@ -630,7 +630,7 @@ dependencies = [
 
 [[package]]
 name = "rmux"
-version = "0.12.25"
+version = "0.12.26"
 dependencies = [
  "anyhow",
  "arboard",

@@ -57,7 +57,9 @@ struct Pane {
     height: usize,
     pid: u32,
     master: Box<dyn MasterPty>,
-    writer: Box<dyn Write + Send>,
+    /// Input for the pane, written to its PTY by a background thread so the UI never
+    /// blocks on a program that has stopped reading (which could deadlock rmux).
+    input: mpsc::Sender<Vec<u8>>,
     child: Box<dyn Child + Send + Sync>,
     output: Vec<u8>,
     rx: Receiver<ReadMessage>,
@@ -83,7 +85,13 @@ impl Pane {
         let child = pair.slave.spawn_command(cmd)?;
         let pid = child.process_id().unwrap_or(0) as u32;
         let mut reader = pair.master.try_clone_reader()?;
-        let writer = pair.master.take_writer()?;
+        let mut writer = pair.master.take_writer()?;
+        let (input, input_rx) = mpsc::channel::<Vec<u8>>();
+        thread::spawn(move || {
+            for chunk in input_rx {
+                if writer.write_all(&chunk).is_err() || writer.flush().is_err() { break; }
+            }
+        });
         let master = pair.master;
 
         let (tx, rx) = mpsc::sync_channel(PTY_CHANNEL_BOUND);
@@ -98,7 +106,7 @@ impl Pane {
             }
         });
         let mut pane = Self {
-            id, x, y, width, height, pid, master, writer, child,
+            id, x, y, width, height, pid, master, input, child,
             output: Vec::new(), rx,
             screen: vt100::Parser::new(rows, cols, SCROLLBACK_LINES),
         };
@@ -145,18 +153,17 @@ impl Pane {
         }
     }
 
-    fn write(&mut self, bytes: &[u8]) { let _ = self.writer.write_all(bytes); let _ = self.writer.flush(); }
+    fn write(&mut self, bytes: &[u8]) { let _ = self.input.send(bytes.to_vec()); }
 
     fn close(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        let _ = self.writer.flush();
     }
 
     fn swap_terminal_state(&mut self, other: &mut Pane) {
         std::mem::swap(&mut self.pid, &mut other.pid);
         std::mem::swap(&mut self.master, &mut other.master);
-        std::mem::swap(&mut self.writer, &mut other.writer);
+        std::mem::swap(&mut self.input, &mut other.input);
         std::mem::swap(&mut self.child, &mut other.child);
         std::mem::swap(&mut self.output, &mut other.output);
         std::mem::swap(&mut self.rx, &mut other.rx);
@@ -977,6 +984,8 @@ impl App {
                     match event::read()? {
                         Event::Resize(w,h)=>{
                             self.screen_width=w as usize; self.screen_height=h as usize;
+                            // Pane sizes change, so a highlight's cell positions would be stale.
+                            self.selection = None;
                             if self.is_zoomed { let bottom=if self.no_instructions{0}else{2}; let p=&mut self.panes[self.active_index]; p.resize(0,0,w as usize,(h as usize).saturating_sub(bottom)); }
                             else {self.recalculate_layout();}
                             self.full_redraw = true;
@@ -1068,6 +1077,14 @@ fn to_ct_color(c: vt100::Color)->CtColor {
 
 fn main()->Result<()> {
     let args=Args::parse();
+    // If rmux panics, put the terminal back (raw mode off, mouse capture off, normal screen)
+    // before the panic message is printed, so the user isn't left with a broken terminal.
+    let default_hook=std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = execute!(io::stdout(), DisableBracketedPaste, DisableMouseCapture, cursor::Show, terminal::LeaveAlternateScreen);
+        let _ = terminal::disable_raw_mode();
+        default_hook(info);
+    }));
     let mut app=App::new(args).context("failed to initialize rmux")?;
     let result=app.run(); app.cleanup(); result
 }
