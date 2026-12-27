@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use clap::{ArgAction, Parser as ClapParser};
 use crossterm::{
     cursor,
-    event::{self, Event, KeyCode, KeyEvent, KeyModifiers},
+    event::{self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind},
     execute, queue,
     style::{Attribute, Color as CtColor, Print, SetAttribute, SetBackgroundColor, SetForegroundColor},
     terminal::{self},
@@ -14,7 +14,7 @@ use std::{
     io::{self, Read, Write},
     sync::mpsc::{self, Receiver},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const DEFAULT_MIN_PANE_WIDTH: usize = 19;
@@ -22,9 +22,11 @@ const DEFAULT_MIN_PANE_HEIGHT: usize = 10;
 const SWAP_ADJACENCY_TOLERANCE: i32 = 1;
 const MAX_OUTPUT: usize = 1_000_000;
 const PTY_CHANNEL_BOUND: usize = 256;
+const SCROLLBACK_LINES: usize = 10_000;
+const SCROLL_STEP: usize = 3;
 
 #[derive(ClapParser, Debug)]
-#[command(name = "rmux", version = "2026.9.26.0", disable_version_flag = true, about = "A lightweight terminal multiplexer.", after_help = "Keys:\n  Ctrl+V                Split vertical\n  Ctrl+H                Split horizontal\n  Ctrl+Space            Toggle zoom\n  Ctrl+B                Toggle broadcast mode\n  Ctrl+Arrows           Navigate between panes\n  Ctrl+Shift+Arrows     Resize pane boundary\n  Alt+Shift+Arrows      Swap with adjacent pane")]
+#[command(name = "rmux", version, disable_version_flag = true, about = "A lightweight terminal multiplexer.", after_help = "Keys:\n  Ctrl+V                Split vertical\n  Ctrl+H                Split horizontal\n  Ctrl+Space            Toggle zoom\n  Ctrl+B                Toggle broadcast mode\n  Ctrl+Arrows           Navigate between panes\n  Ctrl+Shift+Arrows     Resize pane boundary\n  Alt+Shift+Arrows      Swap with adjacent pane\n  Ctrl+Shift+C          Copy highlighted text\n\nMouse:\n  Wheel                 Scroll the pane under the pointer\n  Click                 Focus a pane\n  Drag                  Select text (Ctrl+drag: block selection)\n  Drag top border       Move pane (drop on another to swap)\n  Drag other borders    Resize")]
 struct Args {
     #[arg(short = 's', long = "shell", default_value_t = default_shell())]
     shell: String,
@@ -98,7 +100,7 @@ impl Pane {
         let mut pane = Self {
             id, x, y, width, height, pid, master, writer, child,
             output: Vec::new(), rx,
-            screen: vt100::Parser::new(rows, cols, 0),
+            screen: vt100::Parser::new(rows, cols, SCROLLBACK_LINES),
         };
         pane.notify_window_size();
         Ok(pane)
@@ -110,7 +112,7 @@ impl Pane {
     fn rebuild_screen(&mut self) {
         let rows = self.rows();
         let cols = self.cols();
-        self.screen = vt100::Parser::new(rows, cols, 0);
+        self.screen = vt100::Parser::new(rows, cols, SCROLLBACK_LINES);
         self.screen.process(&self.output);
     }
 
@@ -196,13 +198,24 @@ struct App {
     screen_width: usize,
     screen_height: usize,
     full_redraw: bool,
+    /// Mouse text selection: (pane index, anchor (row,col), current (row,col), block mode).
+    selection: Option<(usize, (u16,u16), (u16,u16), bool)>,
+    /// Pane being dragged by its border: (source pane index, pane under the mouse).
+    pane_drag: Option<(usize, Option<usize>)>,
+    /// Border being dragged to resize: (pane id, which edge of that pane).
+    border_drag: Option<(usize, Direction)>,
+    /// System clipboard, created on first copy. Kept alive because on X11 the
+    /// owning process has to stay around to serve pastes.
+    clipboard: Option<arboard::Clipboard>,
+    /// Short-lived message (e.g. "Copied") shown on the active pane's bottom border.
+    status: Option<(String, Instant)>,
 }
 
 impl App {
     fn new(args: Args) -> Result<Self> {
         terminal::enable_raw_mode()?;
         let (width, height) = terminal::size()?;
-        execute!(io::stdout(), terminal::EnterAlternateScreen, cursor::Hide)?;
+        execute!(io::stdout(), terminal::EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste, cursor::Hide)?;
         let width = width as usize;
         let height = height as usize;
         let bottom = if args.no_instructions { 0 } else { 2 };
@@ -219,17 +232,24 @@ impl App {
             is_zoomed: false, broadcast_mode: false, last_key_code: None,
             screen_width: width, screen_height: height,
             full_redraw: true,
+            selection: None,
+            pane_drag: None,
+            border_drag: None,
+            clipboard: None,
+            status: None,
         })
     }
 
     fn cleanup(&mut self) {
         for p in &mut self.panes { p.close(); }
         let mut out = io::stdout();
-        let _ = execute!(out, cursor::Show, terminal::LeaveAlternateScreen);
+        let _ = execute!(out, DisableBracketedPaste, DisableMouseCapture, cursor::Show, terminal::LeaveAlternateScreen);
         let _ = terminal::disable_raw_mode();
     }
 
     fn recalculate_layout(&mut self) {
+        self.selection = None;
+        self.pane_drag = None;
         if self.panes.is_empty() { return; }
         self.full_redraw = true;
         let bottom = if self.no_instructions { 0 } else { 2 };
@@ -384,7 +404,11 @@ impl App {
     fn swap_active(&mut self, direction: Direction) {
         if self.panes.is_empty() || self.is_zoomed { return; }
         let Some(other) = self.find_swap_pane(direction) else { return; };
-        let current = self.active_index;
+        self.swap_panes(self.active_index, other);
+    }
+
+    fn swap_panes(&mut self, current: usize, other: usize) {
+        if current == other || current >= self.panes.len() || other >= self.panes.len() { return; }
         if current < other {
             let (a,b)=self.panes.split_at_mut(other);
             a[current].swap_terminal_state(&mut b[0]);
@@ -584,6 +608,189 @@ impl App {
         }
     }
 
+    fn handle_mouse(&mut self, m: MouseEvent) -> bool {
+        let (mx, my) = (m.column as usize, m.row as usize);
+        let idx = if self.is_zoomed { Some(self.active_index) } else {
+            self.panes.iter().position(|p| mx >= p.x && mx < p.x + p.width && my >= p.y && my < p.y + p.height)
+        };
+        // Pane-relative cell under the mouse, clamped to the pane's content area.
+        let cell_in = |p: &Pane| {
+            let (rows, cols) = p.screen.screen().size();
+            let r = my.saturating_sub(p.y + 1).min(rows.saturating_sub(1) as usize) as u16;
+            let c = mx.saturating_sub(p.x + 1).min(cols.saturating_sub(1) as usize) as u16;
+            (r, c)
+        };
+        let up = match m.kind {
+            MouseEventKind::ScrollUp => true,
+            MouseEventKind::ScrollDown => false,
+            MouseEventKind::Down(MouseButton::Left) => {
+                let Some(i) = idx else { return false; };
+                self.active_index = i;
+                self.selection = None;
+                let p = &self.panes[i];
+                let (on_top, on_left) = (my == p.y, mx == p.x);
+                let (on_right, on_bottom) = (mx + 1 == p.x + p.width, my + 1 == p.y + p.height);
+                if (on_top || on_left || on_right || on_bottom) && !self.is_zoomed && !self.broadcast_mode && self.panes.len() > 1 {
+                    // Top border (title bar) moves the pane; the other borders resize it
+                    // when there is a split on that side.
+                    let edge = if on_top { None }
+                        else if on_left { Some(Direction::Left) }
+                        else if on_right { Some(Direction::Right) }
+                        else { Some(Direction::Down) };
+                    let id = p.id;
+                    match edge.filter(|&e| self.find_split(id, e).is_some()) {
+                        Some(e) => self.border_drag = Some((id, e)),
+                        None => self.pane_drag = Some((i, None)),
+                    }
+                    return true;
+                }
+                let pos = cell_in(p);
+                let block = m.modifiers.contains(KeyModifiers::CONTROL);
+                self.selection = Some((i, pos, pos, block));
+                return true;
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if let Some((id, edge)) = self.border_drag {
+                    self.drag_border(id, edge, mx, my);
+                    return true;
+                }
+                if let Some((src, target)) = self.pane_drag.as_mut() {
+                    *target = idx.filter(|t| t != src);
+                    return true;
+                }
+                let Some((i, _, end, _)) = self.selection.as_mut() else { return false; };
+                let Some(p) = self.panes.get(*i) else { return false; };
+                *end = cell_in(p);
+                return true;
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if self.border_drag.take().is_some() { return true; }
+                if let Some((src, target)) = self.pane_drag.take() {
+                    if let Some(t) = target { self.swap_panes(src, t); }
+                    return true;
+                }
+                // Releasing only finishes the highlight; Ctrl+Shift+C copies it.
+                if self.selection_text().is_none() { self.selection = None; }
+                return true;
+            }
+            _ => return false,
+        };
+        self.selection = None;
+        let Some(p) = idx.and_then(|i| self.panes.get_mut(i)) else { return false; };
+        if p.screen.screen().alternate_screen() {
+            // Full-screen apps (less, vim, ...) have no scrollback: send arrow keys instead.
+            let seq: &[u8] = if up { b"\x1b[A" } else { b"\x1b[B" };
+            for _ in 0..SCROLL_STEP { p.write(seq); }
+        } else {
+            let cur = p.screen.screen().scrollback();
+            let next = if up { cur + SCROLL_STEP } else { cur.saturating_sub(SCROLL_STEP) };
+            p.screen.screen_mut().set_scrollback(next);
+        }
+        true
+    }
+
+    /// Find the nearest split that has the given edge of the pane on its boundary.
+    /// Returns the path to that split node and the node's area (x, y, w, h).
+    fn find_split(&self, pane_id: usize, edge: Direction) -> Option<(Vec<bool>, (usize, usize, usize, usize))> {
+        let mut path = Vec::new();
+        if !Self::find_path(&self.root, pane_id, &mut path) { return None; }
+        let (vertical, pane_on_right) = match edge {
+            Direction::Left => (true, true),
+            Direction::Right => (true, false),
+            Direction::Down => (false, false),
+            Direction::Up => (false, true),
+        };
+        let bottom = if self.no_instructions { 0 } else { 2 };
+        let (mut x, mut y, mut w, mut h) = (0, 0, self.screen_width, self.screen_height.saturating_sub(bottom).max(1));
+        let mut node = &*self.root;
+        let mut found = None;
+        for (depth, &right) in path.iter().enumerate() {
+            if node.is_vertical == vertical && right == pane_on_right { found = Some((path[..depth].to_vec(), (x, y, w, h))); }
+            if node.is_vertical {
+                let lw = ((w as f64) * node.split_ratio) as usize;
+                if right { x += lw; w = w.saturating_sub(lw); } else { w = lw; }
+            } else {
+                let th = ((h as f64) * node.split_ratio) as usize;
+                if right { y += th; h = h.saturating_sub(th); } else { h = th; }
+            }
+            node = if right { node.right.as_deref()? } else { node.left.as_deref()? };
+        }
+        found
+    }
+
+    fn drag_border(&mut self, pane_id: usize, edge: Direction, mx: usize, my: usize) {
+        let Some((path, (x, y, w, h))) = self.find_split(pane_id, edge) else { self.border_drag = None; return; };
+        let (pos, origin, size) = if matches!(edge, Direction::Left | Direction::Right) { (mx, x, w) } else { (my, y, h) };
+        if size == 0 { return; }
+        // A pane's right/bottom border sits one cell before the split line.
+        let offset = if matches!(edge, Direction::Right | Direction::Down) { 1 } else { 0 };
+        let target = (pos + offset).saturating_sub(origin);
+        let ratio = ((target as f64 + 0.5) / size as f64).clamp(0.01, 0.99);
+        let original = Self::node_at_path_mut(&mut self.root, &path).split_ratio;
+        if ratio == original { return; }
+        Self::node_at_path_mut(&mut self.root, &path).split_ratio = ratio;
+        let bottom = if self.no_instructions { 0 } else { 2 };
+        if !self.check_min_sizes(&self.root, self.screen_width, self.screen_height.saturating_sub(bottom).max(1)) {
+            Self::node_at_path_mut(&mut self.root, &path).split_ratio = original;
+            return;
+        }
+        self.recalculate_layout();
+    }
+
+    fn copy(&mut self, text: &str) {
+        let n = text.chars().count();
+        let msg = if copy_to_clipboard(&mut self.clipboard, text) {
+            format!("Copied {} char{}", n, if n == 1 { "" } else { "s" })
+        } else {
+            "Copy failed: no clipboard available".to_string()
+        };
+        self.status = Some((msg, Instant::now()));
+    }
+
+    fn paste(&mut self, text: &str) {
+        // Terminals send newlines as carriage returns when pasting.
+        let body = text.replace("\r\n", "\r").replace('\n', "\r");
+        let targets: Vec<usize> = if self.broadcast_mode { (0..self.panes.len()).collect() } else { vec![self.active_index] };
+        for i in targets {
+            let Some(p) = self.panes.get_mut(i) else { continue; };
+            p.screen.screen_mut().set_scrollback(0);
+            if p.screen.screen().bracketed_paste() {
+                p.write(format!("\x1b[200~{}\x1b[201~", body).as_bytes());
+            } else {
+                p.write(body.as_bytes());
+            }
+        }
+        let n = text.chars().count();
+        self.selection = None;
+        self.status = Some((format!("Pasted {} char{}", n, if n == 1 { "" } else { "s" }), Instant::now()));
+    }
+
+    /// Text of the current mouse selection, if there is a non-empty one.
+    fn selection_text(&self) -> Option<String> {
+        let (i, a, b, block) = self.selection?;
+        if a == b { return None; }
+        let screen = self.panes.get(i)?.screen.screen();
+        Some(if block {
+            let (c1, c2) = (a.1.min(b.1), a.1.max(b.1));
+            (a.0.min(b.0)..=a.0.max(b.0))
+                .map(|r| screen.contents_between(r, c1, r, c2 + 1).trim_end().to_string())
+                .collect::<Vec<_>>().join("\n")
+        } else {
+            let ((r1, c1), (r2, c2)) = if a <= b { (a, b) } else { (b, a) };
+            screen.contents_between(r1, c1, r2, c2 + 1)
+        })
+    }
+
+    fn is_selected(&self, pane: usize, r: u16, c: u16) -> bool {
+        let Some((i, a, b, block)) = self.selection else { return false; };
+        if i != pane || a == b { return false; }
+        if block {
+            return (a.0.min(b.0)..=a.0.max(b.0)).contains(&r) && (a.1.min(b.1)..=a.1.max(b.1)).contains(&c);
+        }
+        let (start, end) = if a <= b { (a, b) } else { (b, a) };
+        (r, c) >= start && (r, c) <= end
+    }
+
     fn drain_output(&mut self) -> (bool, bool) {
         let mut dead=Vec::new();
         let mut dirty = false;
@@ -602,8 +809,10 @@ impl App {
     }
 
     fn draw(&mut self) -> Result<()> {
-        let mut out=io::stdout();
-        queue!(out, cursor::Hide)?;
+        // Build the whole frame in memory and emit it in one write inside a
+        // synchronized update, so the terminal never shows a half-drawn frame.
+        let mut out: Vec<u8> = Vec::with_capacity(64 * 1024);
+        queue!(out, terminal::BeginSynchronizedUpdate, cursor::Hide)?;
 
         if self.full_redraw {
             queue!(out, terminal::Clear(terminal::ClearType::All))?;
@@ -619,20 +828,24 @@ impl App {
         if !self.no_instructions { self.draw_footer(&mut out)?; }
 
         if let Some(p)=self.panes.get(self.active_index) {
+            let scrolled=p.screen.screen().scrollback()>0;
             let (cy,cx)=p.screen.screen().cursor_position();
             let x=p.x+1+cx as usize; let y=p.y+1+cy as usize;
             let maxx=p.x+p.width.saturating_sub(2); let maxy=p.y+p.height.saturating_sub(2);
-            if x<=maxx && y<=maxy && x<self.screen_width && y<self.screen_height.saturating_sub(bottom) {
+            if !scrolled && x<=maxx && y<=maxy && x<self.screen_width && y<self.screen_height.saturating_sub(bottom) {
                 queue!(out,cursor::MoveTo(x as u16,y as u16),cursor::Show)?;
             } else { queue!(out,cursor::Hide)?; }
         }
-        out.flush()?; Ok(())
+        queue!(out, terminal::EndSynchronizedUpdate)?;
+        let mut stdout=io::stdout().lock();
+        stdout.write_all(&out)?; stdout.flush()?; Ok(())
     }
 
-    fn draw_pane(&self,out:&mut io::Stdout,i:usize,bottom:usize)->Result<()> {
+    fn draw_pane(&self,out:&mut Vec<u8>,i:usize,bottom:usize)->Result<()> {
         let p=&self.panes[i]; let active=i==self.active_index || self.broadcast_mode;
         let attr=if active{Attribute::Bold}else{Attribute::NormalIntensity};
-        let border_fg=if active{CtColor::Yellow}else{CtColor::White};
+        let drop_target=matches!(self.pane_drag, Some((_, Some(t))) if t==i);
+        let border_fg=if drop_target{CtColor::Cyan}else if active{CtColor::Yellow}else{CtColor::White};
         queue!(out,SetForegroundColor(border_fg),SetAttribute(attr))?;
         let right=p.x+p.width.saturating_sub(1); let bottom_y=p.y+p.height.saturating_sub(1);
         let maxy=self.screen_height.saturating_sub(bottom);
@@ -672,7 +885,7 @@ impl App {
                 if let Some(cell) = screen.cell(r, c) {
                     let fg = to_ct_color(cell.fgcolor());
                     let bg = to_ct_color(cell.bgcolor());
-                    let rev = cell.inverse() || is_simulated_cursor;
+                    let rev = cell.inverse() || is_simulated_cursor || self.is_selected(i, r, c);
 
                     let needs_reset = (prev_bold && !cell.bold()) || (prev_under && !cell.underline()) ||
                                       (prev_rev && !rev) || (prev_ital && !cell.italic()) ||
@@ -713,6 +926,17 @@ impl App {
             queue!(out, SetAttribute(Attribute::Reset), SetForegroundColor(border_fg))?;
         }
 
+        if i == self.active_index {
+            if let Some((msg, _)) = &self.status {
+                let label = format!(" [ {} ] ", msg);
+                let len = label.chars().count();
+                if bottom_y < maxy && p.width >= len + 4 {
+                    let tx = p.x + (p.width - len) / 2;
+                    queue!(out, cursor::MoveTo(tx as u16, bottom_y as u16), SetForegroundColor(CtColor::Green), SetAttribute(Attribute::Reverse), Print(label), SetAttribute(Attribute::Reset))?;
+                }
+            }
+        }
+
         if active {
             let zoom=if self.is_zoomed{" [ ZOOMED ] "}else{""}; let pid=format!(" [ PID: {} ] ",p.pid);
             let state_label = if self.broadcast_mode { " [ BROADCAST ] " } else { " [ ACTIVE ] " };
@@ -724,7 +948,7 @@ impl App {
         Ok(())
     }
 
-    fn draw_footer(&self,out:&mut io::Stdout)->Result<()> {
+    fn draw_footer(&self,out:&mut Vec<u8>)->Result<()> {
         let mut m1 = if self.broadcast_mode {
             " [ BROADCAST MODE ACTIVE ] - [Ctrl+B]:Toggle Broadcast ".to_string()
         } else {
@@ -758,15 +982,82 @@ impl App {
                             self.full_redraw = true;
                             dirty = true;
                         }
-                        Event::Key(k)=>{ self.handle_key(k); dirty = true; }
+                        Event::Key(k)=>{
+                            // Ctrl+C / Ctrl+Shift+C while text is highlighted copies it instead
+                            // of interrupting (most terminals send both as the same byte).
+                            let is_copy = matches!(k.code, KeyCode::Char('c' | 'C'))
+                                && k.modifiers.contains(KeyModifiers::CONTROL)
+                                && !k.modifiers.contains(KeyModifiers::ALT);
+                            if is_copy {
+                                if let Some(text) = self.selection_text() {
+                                    self.copy(&text);
+                                    self.selection = None;
+                                    dirty = true;
+                                    continue;
+                                }
+                            }
+                            for p in &mut self.panes { p.screen.screen_mut().set_scrollback(0); }
+                            self.selection = None;
+                            self.handle_key(k); dirty = true;
+                        }
+                        Event::Mouse(m)=>{ if self.handle_mouse(m) { dirty = true; } }
+                        Event::Paste(text)=>{ self.paste(&text); dirty = true; }
                         _=>{}
                     }
                 }
+            }
+            if self.status.as_ref().is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(2)) {
+                self.status = None;
+                dirty = true;
             }
             if dirty { self.draw()?; }
         }
         Ok(())
     }
+}
+
+/// Copy text to the system clipboard. Sends the OSC 52 terminal escape (works in
+/// many terminals, even over SSH), then sets the OS clipboard directly (macOS
+/// pasteboard, Windows, Wayland data-control or X11). If that fails, falls back to
+/// wl-copy/xclip/xsel when present.
+/// Returns false if no system clipboard could be set (only OSC 52 was sent).
+fn copy_to_clipboard(clipboard: &mut Option<arboard::Clipboard>, text: &str) -> bool {
+    let osc = format!("\x1b]52;c;{}\x07", base64(text.as_bytes()));
+    let mut out = io::stdout();
+    let _ = out.write_all(osc.as_bytes());
+    let _ = out.flush();
+    if clipboard.is_none() { *clipboard = arboard::Clipboard::new().ok(); }
+    if let Some(cb) = clipboard.as_mut() {
+        if cb.set_text(text).is_ok() { return true; }
+    }
+    let tools: [(&str, &[&str]); 3] = [("wl-copy", &[]), ("xclip", &["-selection", "clipboard"]), ("xsel", &["-ib"])];
+    for (cmd, args) in tools {
+        let spawned = std::process::Command::new(cmd).args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        if let Ok(mut child) = spawned {
+            if let Some(mut stdin) = child.stdin.take() { let _ = stdin.write_all(text.as_bytes()); }
+            thread::spawn(move || { let _ = child.wait(); });
+            return true;
+        }
+    }
+    false
+}
+
+fn base64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
+        s.push(T[(n >> 18) as usize & 63] as char);
+        s.push(T[(n >> 12) as usize & 63] as char);
+        s.push(if chunk.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        s.push(if chunk.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    s
 }
 
 fn pad_to(s:&str,n:usize)->String { let mut out=s.chars().take(n).collect::<String>(); if out.chars().count()<n{out.push_str(&" ".repeat(n-out.chars().count()));} out }
