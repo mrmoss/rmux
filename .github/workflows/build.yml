@@ -1,0 +1,59 @@
+# Builds and tests rmux on Linux (Intel/AMD and ARM) and macOS, and checks the release downloads
+# can be made (and the .deb installs).
+# NOTE: written without being able to run it; if a runner image or action version has moved on,
+# the fix is usually just bumping it here.
+name: build
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Linux x86_64 and aarch64 (built on 24.04 so it runs there and on everything newer),
+        # and macOS (one universal binary for Apple Silicon and Intel).
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+      - name: The scripts are valid shell
+        run: sh -n package.sh
+      - name: Build
+        run: cargo build --release --locked
+      - name: Test
+        run: cargo test --release --locked
+      - name: Package details
+        run: echo "HOMEPAGE=https://github.com/$GITHUB_REPOSITORY" >> "$GITHUB_ENV"
+      - name: Debian package and .tar.gz (checks the .deb can be made and installed)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y dpkg-dev
+          ./package.sh
+          tar -tzf dist/*.tar.gz
+          dpkg-deb --info dist/*.deb
+          dpkg-deb --contents dist/*.deb
+          sudo apt-get install -y --no-install-recommends ./dist/*.deb
+          rmux --help
+          sudo apt-get remove -y rmux
+      - name: Release download (.tar.gz, universal binary)
+        if: runner.os == 'macOS'
+        run: |
+          ./package.sh
+          tar -tzf dist/*.tar.gz
+          lipo -info target/rmux-macos-universal
+          lipo -info target/rmux-macos-universal | grep -q arm64
+          lipo -info target/rmux-macos-universal | grep -q x86_64
+          target/rmux-macos-universal --help
