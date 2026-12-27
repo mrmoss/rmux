@@ -10,4 +10,4 @@ arboard = { version = "3.7.0", default-features = false, features = ["wayland-da
 clap = { version = "4.6.7", features = ["derive"] }
 crossterm = "0.29.0"
 portable-pty = "0.9.0"
-vt100 = "0.16.2"
+vt100 = "0.18.1"
