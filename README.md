@@ -1,6 +1,6 @@
 # rmux
 
-**A lightweight, no-setup alternative to tmux.** rmux splits one terminal window into panes, each running its own shell. It's one small binary for Linux and macOS, it works with the mouse out of the box, and every shortcut is a single key combination: no prefix key, no config file, nothing to learn before you can use it.
+**A lightweight, no-setup alternative to tmux.** rmux splits one terminal window into panes, each running its own shell. It's one small binary for Linux and macOS, it works with the mouse out of the box, and every shortcut is a single key combination: no prefix key, no config to write, nothing to learn before you can use it.
 
 ```bash
 rmux
@@ -19,12 +19,12 @@ Press `Ctrl+V` to split side by side, `Ctrl+H` to split top and bottom, then cli
 | Block (rectangular) selection | `Ctrl` + drag | Copy mode, then `Space` and `v` (vi keys) |
 | Rearranging panes | Drag a pane's title bar onto another | `swap-pane` commands or shortcuts |
 | Typing into every pane at once | `Ctrl+B` (broadcast mode) | `setw synchronize-panes on` |
-| Configuration | None needed | `~/.tmux.conf` |
+| Configuration | Optional: one plain `key = value` file, created for you with every setting explained | `~/.tmux.conf`, written from scratch |
 | On-screen help | Footer lists every shortcut | `Ctrl+B ?` |
 
 ### Improvements in this version
 
-- **Per-pane scrollback:** the wheel scrolls only the pane under the pointer, through 10,000 lines of history. In full-screen programs (`less`, `vim`, `htop`) it sends arrow keys instead, as a normal terminal does. Any key jumps back to live output.
+- **Per-pane scrollback:** the wheel scrolls only the pane under the pointer, through 10,000 lines of history (capped at 32 MB per pane, so very wide panes keep fewer). In full-screen programs (`less`, `vim`, `htop`) it sends arrow keys instead, as a normal terminal does. Any key jumps back to live output.
 - **Click to focus:** click any pane to make it active.
 - **Text selection that stays inside the pane:** dragging never picks up borders or the pane next to it. `Ctrl` + drag selects a rectangle, for columns of output.
 - **Real clipboard integration:** `Ctrl+Shift+C` copies the highlighted text to the system clipboard (macOS pasteboard, Wayland or X11) with no helper programs to install. It also sends OSC 52, so copying works over SSH in terminals that support it (kitty, Ghostty, WezTerm, Alacritty, foot, iTerm2, Windows Terminal…). While text is highlighted, `Ctrl+C` copies rather than interrupting the program.
@@ -40,7 +40,7 @@ rmux is deliberately small. If you need any of these, stay with tmux:
 
 - **Detach and reattach:** tmux sessions keep running after you close the terminal or lose an SSH connection, and you can reattach later. rmux's panes end when rmux exits.
 - **Windows/tabs:** tmux has several windows per session; rmux has one screen of panes.
-- **Scripting and configuration:** tmux can be driven from scripts, rebound, themed and extended with plugins.
+- **Scripting and deep configuration:** tmux can be driven from scripts, rebound, themed and extended with plugins. rmux has a handful of simple settings.
 - **Copy-mode search** and other keyboard-only text navigation.
 - **Sharing a session** between several terminals or people.
 
@@ -73,12 +73,33 @@ rmux [options]
 
 Options:
 
-- `-s, --shell <SHELL>`: shell to run in each pane; defaults to `$SHELL` or `/bin/bash`
+- `-s, --shell <SHELL>`: shell to run in each pane (overrides the `shell` setting)
 - `-n, --no-instructions`: hide the footer
 - `-d, --debug`: show the last key event in the footer
-- `--min-width <N>`: minimum pane width, default `19`
-- `--min-height <N>`: minimum pane height, default `10`
+- `--min-width <N>`: minimum pane width (overrides `min_pane_width`)
+- `--min-height <N>`: minimum pane height (overrides `min_pane_height`)
 - `-v, --version`: show the version
+
+### Settings
+
+rmux keeps its settings in `~/.config/rmux/rmux.conf` (or `$XDG_CONFIG_HOME/rmux/rmux.conf`), on Linux and macOS. The first time it runs it creates the file with every setting at its default and a comment explaining each one, so you only need to change a value and restart rmux. Command-line options override the file.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `shell` | (empty) | Program to run in each pane; empty means `$SHELL`, or `/bin/bash` |
+| `footer` | `on` | The two lines of key help at the bottom |
+| `mouse` | `on` | `off` leaves the mouse to your terminal (its own scrolling and selection) |
+| `scrollback_lines` | `10000` | Lines of history each pane keeps |
+| `scrollback_mb` | `32` | Most memory each pane's history may use; very wide panes keep fewer lines |
+| `scroll_lines` | `3` | Lines per notch of the scroll wheel |
+| `min_pane_width` | `19` | Smallest pane width, in columns |
+| `min_pane_height` | `10` | Smallest pane height, in rows |
+| `osc52` | `on` | Also copy through the terminal with OSC 52 (works over SSH) |
+| `clipboard_tools` | `on` | If the system clipboard can't be set, try `wl-copy`, `xclip` or `xsel` from your `PATH` |
+| `status_seconds` | `2` | How long "Copied" / "Pasted" stays on the pane border |
+| `debug` | `off` | Show the last key pressed in the footer |
+
+A mistake in the file (an unknown setting, or `mouse = maybe`) is reported when rmux starts, and the default is used instead.
 
 ### Keys
 
@@ -115,9 +136,13 @@ Options:
 
 Each pane owns a pseudo-terminal running its own shell. rmux keeps the raw output of each pane and feeds it through a terminal emulator ([vt100](https://crates.io/crates/vt100)), so a pane can be redrawn at any size: when you resize, zoom or swap panes, its screen is rebuilt from that history. rmux started as a Rust port of a Python multiplexer, `mmux`, and keeps the same design.
 
+Programs in panes can't reach your real terminal: rmux only draws the text they print, so escape sequences that would set your clipboard, change the window title, ask the terminal to type a reply, or hide a link are dropped, and so are the invisible characters that reverse the direction of text.
+
+When a pane's shell exits, or you quit rmux, the shell is hung up (`SIGHUP`, then killed if it doesn't exit), like closing a terminal window; the shell passes the hangup on to its jobs. Programs started with `nohup`, `disown` or `setsid` keep running, as they would after closing a terminal.
+
 ## Releases
 
-Every push builds and tests rmux on Linux (x86_64 and aarch64) and macOS (`.github/workflows/build.yml`). `./package.sh` makes the same release downloads in `dist/` locally.
+Every push builds and tests rmux on Linux (x86_64 and aarch64) and macOS (`.github/workflows/build.yml`). `cargo test` runs unit tests and end-to-end tests that start the real rmux in a pseudo-terminal (`tests/pty.rs`): hostile escape sequences, a 1 MB paste into a busy pane, about 2 MB of random bytes, a failed start, and the settings file. `./package.sh` makes the same release downloads in `dist/` locally.
 
 To make a release:
 

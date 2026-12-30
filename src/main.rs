@@ -1,3 +1,5 @@
+mod config;
+
 use anyhow::{Context, Result};
 use clap::{ArgAction, Parser as ClapParser};
 use crossterm::{
@@ -17,29 +19,75 @@ use std::{
     time::{Duration, Instant},
 };
 
-const DEFAULT_MIN_PANE_WIDTH: usize = 19;
-const DEFAULT_MIN_PANE_HEIGHT: usize = 10;
 const SWAP_ADJACENCY_TOLERANCE: i32 = 1;
 const MAX_OUTPUT: usize = 1_000_000;
 const PTY_CHANNEL_BOUND: usize = 256;
-const SCROLLBACK_LINES: usize = 10_000;
-const SCROLL_STEP: usize = 3;
+/// Scrollback limits per pane (the scrollback_lines and scrollback_mb settings), set once at startup.
+static SCROLLBACK_LINES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(10_000);
+static SCROLLBACK_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(32 << 20);
+
+/// Lines of scrollback for a pane `cols` wide: the scrollback_lines setting, but never more
+/// than fits in scrollback_mb. vt100 stores every cell of every row (32 bytes each), so a
+/// line count alone would let a very wide pane use hundreds of megabytes.
+fn scrollback_lines(cols: u16) -> usize {
+    use std::sync::atomic::Ordering::Relaxed;
+    let row_bytes = (cols.max(1) as usize) * std::mem::size_of::<vt100::Cell>();
+    SCROLLBACK_LINES.load(Relaxed).min(SCROLLBACK_BYTES.load(Relaxed) / row_bytes)
+}
 
 #[derive(ClapParser, Debug)]
-#[command(name = "rmux", version, disable_version_flag = true, about = "A lightweight terminal multiplexer.", after_help = "Keys:\n  Ctrl+V                Split vertical\n  Ctrl+H                Split horizontal\n  Ctrl+Space            Toggle zoom\n  Ctrl+B                Toggle broadcast mode\n  Ctrl+Arrows           Navigate between panes\n  Ctrl+Shift+Arrows     Resize pane boundary\n  Alt+Shift+Arrows      Swap with adjacent pane\n  Ctrl+Shift+C          Copy highlighted text\n\nMouse:\n  Wheel                 Scroll the pane under the pointer\n  Click                 Focus a pane\n  Drag                  Select text (Ctrl+drag: block selection)\n  Drag top border       Move pane (drop on another to swap)\n  Drag other borders    Resize")]
+#[command(name = "rmux", version, disable_version_flag = true, about = "A lightweight terminal multiplexer.", after_help = "Keys:\n  Ctrl+V                Split vertical\n  Ctrl+H                Split horizontal\n  Ctrl+Space            Toggle zoom\n  Ctrl+B                Toggle broadcast mode\n  Ctrl+Arrows           Navigate between panes\n  Ctrl+Shift+Arrows     Resize pane boundary\n  Alt+Shift+Arrows      Swap with adjacent pane\n  Ctrl+Shift+C          Copy highlighted text\n\nMouse:\n  Wheel                 Scroll the pane under the pointer\n  Click                 Focus a pane\n  Drag                  Select text (Ctrl+drag: block selection)\n  Drag top border       Move pane (drop on another to swap)\n  Drag other borders    Resize\n\nSettings: ~/.config/rmux/rmux.conf (created on first run; options above override it)")]
 struct Args {
-    #[arg(short = 's', long = "shell", default_value_t = default_shell())]
-    shell: String,
+    #[arg(short = 's', long = "shell")]
+    shell: Option<String>,
     #[arg(short = 'n', long = "no-instructions")]
     no_instructions: bool,
     #[arg(short = 'd', long = "debug")]
     debug: bool,
     #[arg(short = 'v', long = "version", action = ArgAction::Version)]
     version: Option<bool>,
-    #[arg(long = "min-width", default_value_t = DEFAULT_MIN_PANE_WIDTH)]
+    #[arg(long = "min-width")]
+    min_width: Option<usize>,
+    #[arg(long = "min-height")]
+    min_height: Option<usize>,
+}
+
+/// The settings rmux runs with: ~/.config/rmux/rmux.conf, overridden by command-line options.
+struct Settings {
+    shell: String,
+    footer: bool,
+    debug: bool,
+    mouse: bool,
+    scroll_lines: usize,
     min_width: usize,
-    #[arg(long = "min-height", default_value_t = DEFAULT_MIN_PANE_HEIGHT)]
     min_height: usize,
+    osc52: bool,
+    clipboard_tools: bool,
+    status_seconds: u64,
+}
+
+impl Settings {
+    fn new(args: Args) -> Self {
+        let mut c = config::Config::load();
+        let shell = args.shell.unwrap_or_else(|| c.get("shell")).trim().to_string();
+        let s = Settings {
+            shell: if shell.is_empty() { default_shell() } else { shell },
+            footer: !args.no_instructions && c.on("footer"),
+            debug: args.debug || c.on("debug"),
+            mouse: c.on("mouse"),
+            scroll_lines: c.num("scroll_lines").max(1),
+            min_width: args.min_width.unwrap_or_else(|| c.num("min_pane_width")),
+            min_height: args.min_height.unwrap_or_else(|| c.num("min_pane_height")),
+            osc52: c.on("osc52"),
+            clipboard_tools: c.on("clipboard_tools"),
+            status_seconds: c.num("status_seconds") as u64,
+        };
+        SCROLLBACK_LINES.store(c.num("scrollback_lines"), std::sync::atomic::Ordering::Relaxed);
+        SCROLLBACK_BYTES.store(c.num("scrollback_mb").saturating_mul(1 << 20), std::sync::atomic::Ordering::Relaxed);
+        for w in &c.warnings { eprintln!("rmux: {w}"); }
+        if !c.warnings.is_empty() { std::thread::sleep(Duration::from_secs(2)); }
+        s
+    }
 }
 
 fn default_shell() -> String {
@@ -82,10 +130,11 @@ impl Pane {
         }
 
         cmd.env("TERM", env::var("TERM").unwrap_or_else(|_| "xterm-256color".into()));
-        let child = pair.slave.spawn_command(cmd)?;
-        let pid = child.process_id().unwrap_or(0) as u32;
+        // Open both ends before starting the shell, so a failure here can't leave it running.
         let mut reader = pair.master.try_clone_reader()?;
         let mut writer = pair.master.take_writer()?;
+        let child = pair.slave.spawn_command(cmd)?;
+        let pid = child.process_id().unwrap_or(0) as u32;
         let (input, input_rx) = mpsc::channel::<Vec<u8>>();
         thread::spawn(move || {
             for chunk in input_rx {
@@ -108,7 +157,7 @@ impl Pane {
         let mut pane = Self {
             id, x, y, width, height, pid, master, input, child,
             output: Vec::new(), rx,
-            screen: vt100::Parser::new(rows, cols, SCROLLBACK_LINES),
+            screen: vt100::Parser::new(rows, cols, scrollback_lines(cols)),
         };
         pane.notify_window_size();
         Ok(pane)
@@ -120,7 +169,7 @@ impl Pane {
     fn rebuild_screen(&mut self) {
         let rows = self.rows();
         let cols = self.cols();
-        self.screen = vt100::Parser::new(rows, cols, SCROLLBACK_LINES);
+        self.screen = vt100::Parser::new(rows, cols, scrollback_lines(cols));
         self.screen.process(&self.output);
     }
 
@@ -214,26 +263,35 @@ struct App {
     /// System clipboard, created on first copy. Kept alive because on X11 the
     /// owning process has to stay around to serve pastes.
     clipboard: Option<arboard::Clipboard>,
+    scroll_lines: usize,
+    osc52: bool,
+    clipboard_tools: bool,
+    status_seconds: u64,
     /// Short-lived message (e.g. "Copied") shown on the active pane's bottom border.
     status: Option<(String, Instant)>,
 }
 
 impl App {
-    fn new(args: Args) -> Result<Self> {
+    fn new(args: Settings) -> Result<Self> {
         terminal::enable_raw_mode()?;
         let (width, height) = terminal::size()?;
-        execute!(io::stdout(), terminal::EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste, cursor::Hide)?;
+        execute!(io::stdout(), terminal::EnterAlternateScreen, EnableBracketedPaste, cursor::Hide)?;
+        if args.mouse { execute!(io::stdout(), EnableMouseCapture)?; }
         let width = width as usize;
         let height = height as usize;
-        let bottom = if args.no_instructions { 0 } else { 2 };
+        let bottom = if args.footer { 2 } else { 0 };
         let mut pane = Pane::new(0, &args.shell, 0, 0, width, height.saturating_sub(bottom).max(2))?;
         pane.rebuild_screen();
         Ok(Self {
             shell: args.shell,
-            no_instructions: args.no_instructions,
+            no_instructions: !args.footer,
             debug_mode: args.debug,
             min_pane_width: args.min_width.max(2),
             min_pane_height: args.min_height.max(2),
+            scroll_lines: args.scroll_lines,
+            osc52: args.osc52,
+            clipboard_tools: args.clipboard_tools,
+            status_seconds: args.status_seconds,
             panes: vec![pane], active_index: 0,
             root: LayoutNode::leaf(0), next_id: 1,
             is_zoomed: false, broadcast_mode: false, last_key_code: None,
@@ -687,10 +745,10 @@ impl App {
         if p.screen.screen().alternate_screen() {
             // Full-screen apps (less, vim, ...) have no scrollback: send arrow keys instead.
             let seq: &[u8] = if up { b"\x1b[A" } else { b"\x1b[B" };
-            for _ in 0..SCROLL_STEP { p.write(seq); }
+            for _ in 0..self.scroll_lines { p.write(seq); }
         } else {
             let cur = p.screen.screen().scrollback();
-            let next = if up { cur + SCROLL_STEP } else { cur.saturating_sub(SCROLL_STEP) };
+            let next = if up { cur + self.scroll_lines } else { cur.saturating_sub(self.scroll_lines) };
             p.screen.screen_mut().set_scrollback(next);
         }
         true
@@ -746,8 +804,10 @@ impl App {
 
     fn copy(&mut self, text: &str) {
         let n = text.chars().count();
-        let msg = if copy_to_clipboard(&mut self.clipboard, text) {
+        let msg = if copy_to_clipboard(&mut self.clipboard, text, self.osc52, self.clipboard_tools) {
             format!("Copied {} char{}", n, if n == 1 { "" } else { "s" })
+        } else if self.osc52 {
+            format!("Sent {} char{} to the terminal (OSC 52)", n, if n == 1 { "" } else { "s" })
         } else {
             "Copy failed: no clipboard available".to_string()
         };
@@ -915,7 +975,13 @@ impl App {
                     if cell.dim() && !prev_dim { queue!(out, SetAttribute(Attribute::Dim))?; prev_dim = true; }
 
                     let ch = cell.contents();
-                    if ch.is_empty() { queue!(out, Print(' '))?; } else { queue!(out, Print(ch))?; }
+                    if ch.is_empty() { queue!(out, Print(' '))?; }
+                    else if ch.chars().any(is_bidi_control) {
+                        // Direction overrides can make the terminal show text in a misleading order.
+                        let clean: String = ch.chars().filter(|&c| !is_bidi_control(c)).collect();
+                        queue!(out, Print(if clean.is_empty() { " ".to_string() } else { clean }))?;
+                    }
+                    else { queue!(out, Print(ch))?; }
                 } else {
                     if is_simulated_cursor {
                         if !prev_rev { queue!(out, SetAttribute(Attribute::Reverse))?; prev_rev = true; }
@@ -1015,7 +1081,7 @@ impl App {
                     }
                 }
             }
-            if self.status.as_ref().is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(2)) {
+            if self.status.as_ref().is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(self.status_seconds)) {
                 self.status = None;
                 dirty = true;
             }
@@ -1030,15 +1096,18 @@ impl App {
 /// pasteboard, Windows, Wayland data-control or X11). If that fails, falls back to
 /// wl-copy/xclip/xsel when present.
 /// Returns false if no system clipboard could be set (only OSC 52 was sent).
-fn copy_to_clipboard(clipboard: &mut Option<arboard::Clipboard>, text: &str) -> bool {
-    let osc = format!("\x1b]52;c;{}\x07", base64(text.as_bytes()));
-    let mut out = io::stdout();
-    let _ = out.write_all(osc.as_bytes());
-    let _ = out.flush();
+fn copy_to_clipboard(clipboard: &mut Option<arboard::Clipboard>, text: &str, osc52: bool, tools: bool) -> bool {
+    if osc52 {
+        let osc = format!("\x1b]52;c;{}\x07", base64(text.as_bytes()));
+        let mut out = io::stdout();
+        let _ = out.write_all(osc.as_bytes());
+        let _ = out.flush();
+    }
     if clipboard.is_none() { *clipboard = arboard::Clipboard::new().ok(); }
     if let Some(cb) = clipboard.as_mut() {
         if cb.set_text(text).is_ok() { return true; }
     }
+    if !tools { return false; }
     let tools: [(&str, &[&str]); 3] = [("wl-copy", &[]), ("xclip", &["-selection", "clipboard"]), ("xsel", &["-ib"])];
     for (cmd, args) in tools {
         let spawned = std::process::Command::new(cmd).args(args)
@@ -1069,10 +1138,21 @@ fn base64(data: &[u8]) -> String {
     s
 }
 
+/// Unicode bidirectional formatting characters (LRM/RLM, embeddings, overrides, isolates).
+fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
 fn pad_to(s:&str,n:usize)->String { let mut out=s.chars().take(n).collect::<String>(); if out.chars().count()<n{out.push_str(&" ".repeat(n-out.chars().count()));} out }
 
 fn to_ct_color(c: vt100::Color)->CtColor {
     match c { vt100::Color::Default=>CtColor::Reset, vt100::Color::Idx(i)=>CtColor::AnsiValue(i), vt100::Color::Rgb(r,g,b)=>CtColor::Rgb{r,g,b} }
+}
+
+/// Undo everything App::new does to the terminal: raw mode, mouse capture, paste mode, alternate screen.
+fn restore_terminal() {
+    let _ = execute!(io::stdout(), DisableBracketedPaste, DisableMouseCapture, cursor::Show, terminal::LeaveAlternateScreen);
+    let _ = terminal::disable_raw_mode();
 }
 
 fn main()->Result<()> {
@@ -1081,10 +1161,43 @@ fn main()->Result<()> {
     // before the panic message is printed, so the user isn't left with a broken terminal.
     let default_hook=std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = execute!(io::stdout(), DisableBracketedPaste, DisableMouseCapture, cursor::Show, terminal::LeaveAlternateScreen);
-        let _ = terminal::disable_raw_mode();
+        restore_terminal();
         default_hook(info);
     }));
-    let mut app=App::new(args).context("failed to initialize rmux")?;
+    // Same if starting up fails (e.g. a shell that doesn't exist), before the error is printed.
+    let mut app=match App::new(Settings::new(args)) {
+        Ok(app) => app,
+        Err(e) => { restore_terminal(); return Err(e).context("failed to initialize rmux"); }
+    };
     let result=app.run(); app.cleanup(); result
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_matches_the_standard_encoding() {
+        for (input, want) in [("", ""), ("a", "YQ=="), ("ab", "YWI="), ("abc", "YWJj"), ("hello world\n", "aGVsbG8gd29ybGQK")] {
+            assert_eq!(base64(input.as_bytes()), want);
+        }
+    }
+
+    #[test]
+    fn bidi_controls_are_recognised() {
+        for c in ['\u{200E}', '\u{200F}', '\u{061C}', '\u{202A}', '\u{202E}', '\u{2066}', '\u{2069}'] {
+            assert!(is_bidi_control(c), "{:?}", c);
+        }
+        for c in ['a', ' ', 'é', 'א', '\u{2070}', '\u{2029}'] {
+            assert!(!is_bidi_control(c), "{:?}", c);
+        }
+    }
+
+    #[test]
+    fn scrollback_is_limited_by_memory_for_wide_panes() {
+        // defaults: 10,000 lines, 32 MB
+        assert_eq!(scrollback_lines(80), 10_000);
+        let wide = scrollback_lines(1000);
+        assert!(wide < 10_000);
+        assert!(wide * 1000 * std::mem::size_of::<vt100::Cell>() <= 32 << 20);
+    }
 }
