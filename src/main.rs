@@ -29,6 +29,18 @@ static SCROLLBACK_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::Ato
 /// Lines of scrollback for a pane `cols` wide: the scrollback_lines setting, but never more
 /// than fits in scrollback_mb. vt100 stores every cell of every row (32 bytes each), so a
 /// line count alone would let a very wide pane use hundreds of megabytes.
+/// A pane dimension as vt100 wants it. rmux keeps every pane at least 1x1, so 0 never
+/// happens; it would become 1 rather than panic.
+fn nonzero(n: u16) -> std::num::NonZeroU16 {
+    std::num::NonZeroU16::new(n).unwrap_or(std::num::NonZeroU16::MIN)
+}
+
+/// A vt100 screen's (rows, cols) as plain numbers.
+fn screen_size(screen: &vt100::Screen) -> (u16, u16) {
+    let (rows, cols) = screen.size();
+    (rows.get(), cols.get())
+}
+
 fn scrollback_lines(cols: u16) -> usize {
     use std::sync::atomic::Ordering::Relaxed;
     let row_bytes = (cols.max(1) as usize) * std::mem::size_of::<vt100::Cell>();
@@ -157,7 +169,7 @@ impl Pane {
         let mut pane = Self {
             id, x, y, width, height, pid, master, input, child,
             output: Vec::new(), rx,
-            screen: vt100::Parser::new(rows, cols, scrollback_lines(cols)),
+            screen: vt100::Parser::new(nonzero(rows), nonzero(cols), scrollback_lines(cols)),
         };
         pane.notify_window_size();
         Ok(pane)
@@ -169,7 +181,7 @@ impl Pane {
     fn rebuild_screen(&mut self) {
         let rows = self.rows();
         let cols = self.cols();
-        self.screen = vt100::Parser::new(rows, cols, scrollback_lines(cols));
+        self.screen = vt100::Parser::new(nonzero(rows), nonzero(cols), scrollback_lines(cols));
         self.screen.process(&self.output);
     }
 
@@ -178,7 +190,7 @@ impl Pane {
     }
 
     fn refresh_window_size(&mut self) {
-        let (rows, cols) = self.screen.screen().size();
+        let (rows, cols) = screen_size(self.screen.screen());
         if rows != self.rows() || cols != self.cols() {
             self.rebuild_screen();
             self.notify_window_size();
@@ -680,7 +692,7 @@ impl App {
         };
         // Pane-relative cell under the mouse, clamped to the pane's content area.
         let cell_in = |p: &Pane| {
-            let (rows, cols) = p.screen.screen().size();
+            let (rows, cols) = screen_size(p.screen.screen());
             let r = my.saturating_sub(p.y + 1).min(rows.saturating_sub(1) as usize) as u16;
             let c = mx.saturating_sub(p.x + 1).min(cols.saturating_sub(1) as usize) as u16;
             (r, c)
@@ -926,7 +938,7 @@ impl App {
         }
 
         let screen = p.screen.screen();
-        let (rows, cols) = screen.size();
+        let (rows, cols) = screen_size(screen);
         let (cursor_r, cursor_c) = screen.cursor_position();
 
         for r in 0..rows {
@@ -1190,6 +1202,24 @@ mod tests {
         for c in ['a', ' ', 'é', 'א', '\u{2070}', '\u{2029}'] {
             assert!(!is_bidi_control(c), "{:?}", c);
         }
+    }
+
+    #[test]
+    fn selection_text_matches_what_is_on_screen() {
+        // Copying relies on vt100's contents_between: end column exclusive, rows joined by newlines.
+        let mut p = vt100::Parser::new(nonzero(5), nonzero(20), 100);
+        p.process(b"hello world\r\nsecond line\r\nthird");
+        let s = p.screen();
+        assert_eq!(s.contents_between(0, 0, 0, 5), "hello");
+        assert_eq!(s.contents_between(0, 6, 1, 6), "world\nsecond");
+        assert_eq!(s.contents_between(0, 0, 2, 5), "hello world\nsecond line\nthird");
+        assert_eq!(screen_size(s), (5, 20));
+    }
+
+    #[test]
+    fn nonzero_never_panics() {
+        assert_eq!(nonzero(0).get(), 1);
+        assert_eq!(nonzero(42).get(), 42);
     }
 
     #[test]
